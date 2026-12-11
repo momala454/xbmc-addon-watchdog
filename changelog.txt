@@ -1,4 +1,4 @@
-v1.1.3 (unreleased, fork)
+v1.1.3 (fork)
 - Restart watches that stopped (network share lost after a NAS reboot or a
   long sleep, poller errors) once their path answers again, then rescan the
   source. Sources missing at startup are watched once they appear.
