@@ -18,6 +18,7 @@
 
 
 import os
+import threading
 from watchdog.observers.api import BaseObserver
 from watchdog.observers.api import ObservedWatch
 from .polling_local import LocalPoller
@@ -36,6 +37,41 @@ except:
         except:
             NativeEmitter = LocalPoller
 
+try:
+    from watchdog.observers.read_directory_changes import WindowsApiEmitter
+    from watchdog.observers.winapi import close_directory_handle
+except Exception:
+    WindowsApiEmitter = None
+
+
+if WindowsApiEmitter is not None and NativeEmitter is WindowsApiEmitter:
+    class SafeWindowsApiEmitter(WindowsApiEmitter):
+        """WindowsApiEmitter that closes its directory handle only once.
+
+        BaseThread.stop() calls on_thread_stop() every time it is called, and
+        WindowsApiEmitter.on_thread_stop() closes self._handle without clearing
+        it. The emitter stops itself when ReadDirectoryChangesW fails (for
+        example error 64 when a network share goes away), so stopping it again
+        later (unschedule, observer shutdown) would close the same handle value
+        twice, and the second close could hit an unrelated handle that reused
+        the value. self._handle is left untouched: the emitter thread may still
+        be reading it.
+        """
+
+        def __init__(self, *args, **kwargs):
+            WindowsApiEmitter.__init__(self, *args, **kwargs)
+            self._close_lock = threading.Lock()
+            self._closed = False
+
+        def on_thread_stop(self):
+            with self._close_lock:
+                if self._closed or not self._handle:
+                    return
+                self._closed = True
+            close_directory_handle(self._handle)
+
+    NativeEmitter = SafeWindowsApiEmitter
+
 
 class MultiEmitterObserver(BaseObserver):
     def __init__(self):
@@ -46,11 +82,21 @@ class MultiEmitterObserver(BaseObserver):
         return [w.path for w in self._watches]
 
     def schedule(self, event_handler, path, emitter_cls=None):
+        """Starts an emitter for path and returns its watch, or None if the
+        observer stopped in the meantime."""
+        watch = ObservedWatch(path, True)
+        emitter = emitter_cls(self.event_queue, watch, self.timeout)
+        # Started outside the lock: opening a directory on a network share can
+        # block for seconds, and the lock is also needed to dispatch events and
+        # to stop the observer.
+        if self.is_alive():
+            emitter.start()
         with self._lock:
-            watch = ObservedWatch(path, True)
-            emitter = emitter_cls(self.event_queue, watch, self.timeout)
-            if self.is_alive():
-                emitter.start()
+            if not self.should_keep_running():
+                # stop() sets the stop flag before it takes the lock to stop
+                # the emitters it knows: this one would be left running.
+                emitter.stop()
+                return None
             self._add_handler_for_watch(event_handler, watch)
             self._add_emitter(emitter)
             self._watches.add(watch)

@@ -164,6 +164,139 @@ class EventHandler(FileSystemEventHandler):
         return False
 
 
+class WatchedSource(object):
+    """A library source and its current watch (None when not watched)."""
+
+    def __init__(self, libtype, path, event_handler):
+        self.libtype = libtype
+        self.path = path
+        self.event_handler = event_handler
+        self.watch = None
+        self.reported_down = False
+        self.reported_failure = False
+
+
+class WatchGuard(threading.Thread):
+    """Restarts the watch of a source whose emitter stopped, once its path
+    answers again, and queues a scan of that source to catch files added in
+    the meantime.
+
+    On Windows, when a network share goes away (NAS reboot, session lost after
+    sleep), ReadDirectoryChangesW fails with error 64; watchdog 0.10.2 takes
+    this for a deleted root and stops the emitter silently, so the source is
+    never watched again. Pollers also end silently on errors. Sources missing
+    at startup are picked up the same way.
+
+    While every watch runs, a pass only checks emitter threads: no filesystem
+    access. Paths are probed only for sources that are down, once per drive
+    per pass. Runs in its own thread so a slow network probe can never delay
+    the add-on shutdown.
+    """
+
+    INTERVAL = 30
+
+    def __init__(self, observer, sources, xbmcif, monitor):
+        threading.Thread.__init__(self, name="WatchGuard")
+        self.daemon = True
+        self._observer = observer
+        self._sources = sources
+        self._xbmcif = xbmcif
+        self._monitor = monitor
+        self._stop_event = Event()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def _stopping(self):
+        return self._stop_event.is_set() or self._monitor.abortRequested()
+
+    def run(self):
+        while not self._stopping():
+            if self._monitor.waitForAbort(self.INTERVAL) or self._stopping():
+                return
+            try:
+                self._check()
+            except Exception:
+                log("[guard] unexpected error: %s" % traceback.format_exc(), xbmc.LOGERROR)
+
+    def _is_running(self, source):
+        if source.watch is None:
+            return False
+        with self._observer._lock:
+            emitter = self._observer._emitter_for_watch.get(source.watch)
+        return emitter is not None and emitter.is_alive()
+
+    def _check(self):
+        drives = {}
+        for source in self._sources:
+            if self._stopping():
+                return
+            if self._is_running(source):
+                continue
+            if not source.reported_down:
+                log("[guard] watch of <%s> is down, will restart it when it answers"
+                    % source.path, xbmc.LOGINFO)
+                source.reported_down = True
+            root = _drive_root(source.path)
+            if root not in drives:
+                drives[root] = _answers(root)
+            if drives[root] and _answers(source.path):
+                self._restart(source)
+
+    def _restart(self, source):
+        with self._observer._lock:
+            if source.watch is not None and \
+                    self._observer._emitter_for_watch.get(source.watch) is not None:
+                try:
+                    self._observer.unschedule(source.watch)
+                except Exception:
+                    log("[guard] failed to unschedule <%s>: %s"
+                        % (source.path, traceback.format_exc()), xbmc.LOGWARNING)
+            source.watch = None
+        # Outside the lock: schedule() opens the directory, which can block on
+        # a network share, and registers the emitter only if the observer is
+        # not stopping.
+        if self._stopping():
+            return
+        try:
+            emitter_cls = emitters.select_emitter(source.path)
+            source.watch = self._observer.schedule(
+                source.event_handler, path=source.path, emitter_cls=emitter_cls)
+        except Exception as e:
+            # Logged once: the guard retries every pass.
+            level = xbmc.LOGDEBUG if source.reported_failure else xbmc.LOGWARNING
+            log("[guard] failed to restart watch of <%s>: %s" % (source.path, e), level)
+            source.reported_failure = True
+            return
+        if source.watch is None:
+            return  # observer stopping
+        log("[guard] watch of <%s> restarted using %s" % (source.path, emitter_cls),
+            xbmc.LOGINFO)
+        source.reported_down = False
+        source.reported_failure = False
+        if settings.FORCE_GLOBAL_SCAN and source.libtype == 'video':
+            self._xbmcif.queue_scan(source.libtype)
+        else:
+            self._xbmcif.queue_scan(source.libtype, source.path)
+
+
+def _drive_root(path):
+    drive = os.path.splitdrive(path)[0]
+    return drive + os.sep if drive else path
+
+
+def _answers(path):
+    """True if the directory exists and can be listed (a dead network share
+    fails to list)."""
+    try:
+        if not os.path.isdir(path):
+            return False
+        os.listdir(path)
+        return True
+    except Exception:
+        return False
+
+
 def main():
     monitor = xbmc.Monitor()
     progress = xbmcgui.DialogProgressBG()
@@ -210,9 +343,15 @@ def main():
     observer = MultiEmitterObserver()
     observer.start()  # start so emitters are started on schedule
 
+    watched = []
     for i, (libtype, path) in enumerate(sources):
         if progress:
             progress.update(int((i+1)/len(sources)*100), message="Setting up %s" % path)
+        eh = EventHandler(libtype, path, xbmcif)
+        source = WatchedSource(libtype, path, eh)
+        if not utils.is_url(path):
+            # URL sources (VFS) are not restarted by the guard.
+            watched.append(source)
         try:
             emitter_cls = emitters.select_emitter(path)
         except IOError:
@@ -222,9 +361,10 @@ def main():
             if monitor.abortRequested():
                 break
 
-        eh = EventHandler(libtype, path, xbmcif)
         try:
-            observer.schedule(eh, path=path, emitter_cls=emitter_cls)
+            source.watch = observer.schedule(eh, path=path, emitter_cls=emitter_cls)
+            if source.watch is None:
+                break  # observer stopping
             log("watching <%s> using %s" % (path, emitter_cls))
         except Exception:
             traceback.print_exc()
@@ -234,6 +374,8 @@ def main():
                 break
 
     xbmcif.start()
+    guard = WatchGuard(observer, watched, xbmcif, monitor)
+    guard.start()
     if progress:
         progress.close()
     log("initialization done")
@@ -252,10 +394,14 @@ def main():
     monitor.waitForAbort()
 
     log("stopping..")
+    guard.stop()
     observer.stop()
     xbmcif.stop()
     observer.join()
     xbmcif.join()
+    # The guard returns as soon as abort is requested, except during a slow
+    # network probe: bounded wait, it is a daemon thread anyway.
+    guard.join(2)
 
 if __name__ == "__main__":
     main()
