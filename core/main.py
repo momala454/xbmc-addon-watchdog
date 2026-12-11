@@ -65,14 +65,32 @@ class XBMCIF(threading.Thread):
                 self._cmd_queue.put("CleanLibrary(%s,%s)"
                                     % (library, settings.SHOW_PROGRESS_DIALOG))
 
+    @staticmethod
+    def _library_busy():
+        return xbmc.getCondVisibility('Library.IsScanning')
+
     def run(self):
         player = xbmc.Player()
         while True:
             self._cmd_queue.wait()
             if self._stop_event.wait(settings.SCAN_DELAY):
                 return
-            while player.isPlaying():
-                self._stop_event.wait(1)
+            # Wait while something plays, and while Kodi is scanning or
+            # cleaning a library: UpdateLibrary/CleanLibrary STOP a running
+            # scan instead of starting a new one (Kodi LibraryBuiltins), so
+            # sending a command now would cancel that scan and scan nothing.
+            # Done before get_nowait() so duplicates queued meanwhile are
+            # still merged.
+            waited = 0
+            logged_at = None
+            while player.isPlaying() or self._library_busy():
+                if self._library_busy() and (logged_at is None or waited - logged_at >= 600):
+                    log("[xbmcif] library scan in progress, waiting for it to end",
+                        xbmc.LOGINFO)
+                    logged_at = waited
+                if self._stop_event.wait(1):
+                    return
+                waited += 1
             if self._stop_event.is_set():
                 return
 
